@@ -1,4 +1,5 @@
 use mtop_client::{Discovery, MemcachedClient, Timeout};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -110,7 +111,11 @@ impl Checker {
 
             let set_time = set_start.elapsed();
             let get_start = Instant::now();
-            match conn.get(&[key]).timeout(self.timeout, "connection.get").await {
+            match conn
+                .get(&[key], NonZeroUsize::new(1).unwrap())
+                .timeout(self.timeout, "connection.get")
+                .await
+            {
                 Ok(_) => {}
                 Err(e) => {
                     tracing::warn!(message = "failed to get key", host = host, addr = %server.id(), err = %e);

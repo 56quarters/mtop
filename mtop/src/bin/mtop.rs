@@ -2,7 +2,7 @@ use clap::{Parser, ValueHint};
 use mtop::duration::DurationString;
 use mtop::queue::{BlockingStatsQueue, Host, StatsQueue};
 use mtop::ui::{TAILWIND, Theme};
-use mtop_client::{Discovery, MemcachedClient, MtopError, Server, Timeout, TlsConfig};
+use mtop_client::{Discovery, MemcachedClient, MtopError, Server, TlsConfig};
 use rustls_pki_types::{InvalidDnsNameError, ServerName};
 use std::env;
 use std::num::NonZeroU64;
@@ -150,7 +150,9 @@ async fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let client = match mtop::discovery::new_client(&servers, opts.connections.get(), (&opts).try_into().ok()).await {
+    let client = match mtop::discovery::new_client(&servers, opts.connections.get(), timeout, (&opts).try_into().ok())
+        .await
+    {
         Ok(v) => v,
         Err(e) => {
             tracing::error!(message = "unable to initialize memcached client", hosts = fmt_servers(&servers), err = %e);
@@ -158,7 +160,7 @@ async fn main() -> ExitCode {
         }
     };
 
-    let update_task = UpdateTask::new(client, measurements.clone(), timeout);
+    let update_task = UpdateTask::new(client, measurements.clone());
     if let Err(e) = update_task.connect().await {
         tracing::error!(message = "unable to connect to memcached servers", hosts = fmt_servers(&servers), err = %e);
         return ExitCode::FAILURE;
@@ -218,19 +220,17 @@ fn fmt_servers(servers: &[Server]) -> String {
 struct UpdateTask {
     client: MemcachedClient,
     queue: Arc<StatsQueue>,
-    timeout: Duration,
 }
 
 impl UpdateTask {
-    fn new(client: MemcachedClient, queue: Arc<StatsQueue>, timeout: Duration) -> Self {
-        UpdateTask { client, queue, timeout }
+    fn new(client: MemcachedClient, queue: Arc<StatsQueue>) -> Self {
+        UpdateTask { client, queue }
     }
 
     async fn connect(&self) -> Result<(), MtopError> {
         let pings = self
             .client
             .ping()
-            .timeout(self.timeout, "client.ping")
             .instrument(tracing::span!(Level::INFO, "client.ping"))
             .await?;
 
@@ -245,21 +245,18 @@ impl UpdateTask {
         let stats = self
             .client
             .stats()
-            .timeout(self.timeout, "client.stats")
             .instrument(tracing::span!(Level::INFO, "client.stats"))
             .await?;
 
         let mut slabs = self
             .client
             .slabs()
-            .timeout(self.timeout, "client.slabs")
             .instrument(tracing::span!(Level::INFO, "client.slabs"))
             .await?;
 
         let mut items = self
             .client
             .items()
-            .timeout(self.timeout, "client.items")
             .instrument(tracing::span!(Level::INFO, "client.items"))
             .await?;
 
