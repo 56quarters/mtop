@@ -1,4 +1,4 @@
-use crate::core::{ErrorKind, Key, Memcached, Meta, MtopError, SlabItems, Slabs, Stats, Value};
+use crate::core::{ErrorKind, Item, Key, Memcached, Meta, MtopError, SetMultiCounts, SlabItems, Slabs, Stats, Value};
 use crate::discovery::{Server, ServerID};
 use crate::net::{self, TlsConfig};
 use crate::pool::{ClientFactory, ClientPool, ClientPoolConfig, PooledClient};
@@ -21,16 +21,18 @@ use tracing::instrument::WithSubscriber;
 pub struct TlsTcpClientFactory {
     client_config: Arc<ClientConfig>,
     server_name: Option<ServerName<'static>>,
+    timeout: Duration,
 }
 
 impl TlsTcpClientFactory {
-    pub async fn new(tls: TlsConfig) -> Result<Self, MtopError> {
+    pub async fn new(tls: TlsConfig, timeout: Duration) -> Result<Self, MtopError> {
         let server_name = tls.server_name.clone();
         let client_config = Arc::new(net::tls_client_config(tls).await?);
 
         Ok(Self {
             client_config,
             server_name,
+            timeout,
         })
     }
 }
@@ -50,14 +52,22 @@ impl ClientFactory<Server, Memcached> for TlsTcpClientFactory {
             id @ ServerID::Path(_) => panic!("unexpected {:?} passed to TlsTcpClientFactory: this is a bug", id),
         };
 
-        Ok(Memcached::new(read, write))
+        Ok(Memcached::new(read, write, self.timeout))
     }
 }
 
 /// Implementation of a `ClientFactory` that creates new Memcached clients that
 /// use plaintext TCP connections.
 #[derive(Debug)]
-pub struct TcpClientFactory;
+pub struct TcpClientFactory {
+    timeout: Duration,
+}
+
+impl TcpClientFactory {
+    pub fn new(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+}
 
 #[async_trait]
 impl ClientFactory<Server, Memcached> for TcpClientFactory {
@@ -68,7 +78,7 @@ impl ClientFactory<Server, Memcached> for TcpClientFactory {
             id @ ServerID::Path(_) => panic!("unexpected {:?} passed to TcpClientFactory: this is a bug", id),
         };
 
-        Ok(Memcached::new(read, write))
+        Ok(Memcached::new(read, write, self.timeout))
     }
 }
 
@@ -76,7 +86,16 @@ impl ClientFactory<Server, Memcached> for TcpClientFactory {
 /// use plaintext UNIX socket connections.
 #[cfg(unix)]
 #[derive(Debug)]
-pub struct UnixClientFactory;
+pub struct UnixClientFactory {
+    timeout: Duration,
+}
+
+#[cfg(unix)]
+impl UnixClientFactory {
+    pub fn new(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+}
 
 #[cfg(unix)]
 #[async_trait]
@@ -87,7 +106,7 @@ impl ClientFactory<Server, Memcached> for UnixClientFactory {
             id => panic!("unexpected {:?} passed to UnixClientFactory: this is a bug", id),
         };
 
-        Ok(Memcached::new(read, write))
+        Ok(Memcached::new(read, write, self.timeout))
     }
 }
 
@@ -167,7 +186,15 @@ pub struct ServersResponse<T> {
 /// Response for values indexed by key and errors indexed by server.
 #[derive(Debug, Default)]
 pub struct ValuesResponse {
-    pub values: HashMap<String, Value>,
+    pub values: HashMap<Key, Value>,
+    pub errors: HashMap<ServerID, MtopError>,
+}
+
+/// Response for setting multiple values at a time with counts of the result of
+/// setting values and errors indexed by server.
+#[derive(Debug, Default)]
+pub struct SetMultiResponse {
+    pub counts: SetMultiCounts,
     pub errors: HashMap<ServerID, MtopError>,
 }
 
@@ -466,6 +493,69 @@ impl MemcachedClient {
         operation_for_key!(self, decr, key, delta)
     }
 
+    /// Store each item into the appropriate server based on its key.
+    ///
+    /// Batch controls how many writes are sent to each server at a time. If there are more
+    /// items to be written to a server than `batch`, multiple writes will be used for those
+    /// items.
+    ///
+    /// This method uses a selector implementation to determine which server "owns" each item
+    /// based on its key. A future is spawned for each server and the counts of which how many
+    /// items could be stored are merged together. Items are counted as "unknown" if there was
+    /// an error storing them on a server. They may or may not have been stored on the server.
+    /// A pooled connection to each server is used if available, otherwise new connections are
+    /// established.
+    pub async fn set_multi<I>(&self, items: I, batch: usize) -> Result<SetMultiResponse, MtopError>
+    where
+        I: IntoIterator<Item = Item>,
+    {
+        let mut total_items = 0;
+        let mut by_server: HashMap<Server, Vec<Item>> = HashMap::new();
+
+        for item in items {
+            total_items += 1;
+
+            let server = self.selector.server(&item.key)?;
+            let entry = by_server.entry(server).or_default();
+            entry.push(item);
+        }
+
+        let tasks = by_server
+            .into_iter()
+            .map(|(server, items)| {
+                (
+                    server.id().clone(),
+                    spawn_for_host!(self, &server, set_multi, items, batch),
+                )
+            })
+            .collect::<Vec<_>>();
+
+        let mut counts = SetMultiCounts::default();
+        let mut errors = HashMap::new();
+
+        for (id, task) in tasks {
+            match task.await {
+                Ok(Ok(server_counts)) => {
+                    counts += server_counts;
+                }
+                Ok(Err(e)) => {
+                    errors.insert(id, e);
+                }
+                Err(e) => {
+                    errors.insert(id, MtopError::runtime_cause("set-multi items", e));
+                }
+            }
+        }
+
+        // Anything that we attempted to set that isn't accounted for in explicit
+        // responses from a server is "unknown". This tracks items that we aren't
+        // sure if they got set because an operation on that particular server
+        // returned an error.
+        counts.unknown = total_items - counts.stored - counts.not_stored - counts.server_error;
+
+        Ok(SetMultiResponse { counts, errors })
+    }
+
     /// Store the provided item in the cache, regardless of whether it already exists.
     ///
     /// This method uses a selector implementation to determine which server "owns" the provided
@@ -542,7 +632,7 @@ impl fmt::Debug for MemcachedClient {
 #[cfg(test)]
 mod test {
     use super::{MemcachedClient, MemcachedClientConfig, Selector};
-    use crate::core::{ErrorKind, Key, Memcached, MtopError, Value};
+    use crate::core::{ErrorKind, Item, Key, Memcached, MtopError, Value};
     use crate::discovery::{Server, ServerID};
     use crate::pool::ClientFactory;
     use async_trait::async_trait;
@@ -584,7 +674,7 @@ mod test {
                 .cloned()
                 .ok_or_else(|| MtopError::runtime(format!("no server for {:?}", key)))?;
             let reads = Cursor::new(bytes);
-            Ok(Memcached::new(reads, Vec::new()))
+            Ok(Memcached::new(reads, Vec::new(), Duration::from_secs(1)))
         }
     }
 
@@ -623,13 +713,14 @@ mod test {
     }
 
     // NOTE: We aren't testing all methods of the client, just a representative
-    //  selection. This is because there are only really four types of methods
+    //  selection. This is because there are only really a few types of methods
     //  in the client:
     //  1 - methods that operate on every server via operation_for_all!
     //  2 - methods that operate on a single server based on the key via
     //      operation_for_key!
     //  3 - the get method that has its own non-macro implementation.
     //  4 - the flush_all method that has its own non-macro implementation.
+    //  5 - the set_multi method that has its own non-macro implementation.
 
     //////////
     // ping //
@@ -733,7 +824,7 @@ mod test {
         assert_eq!(
             response.values.get("key1"),
             Some(&Value {
-                key: "key1".to_owned(),
+                key: Key::try_from("key1").unwrap(),
                 cas: 123,
                 flags: 1,
                 data: "foobar".as_bytes().to_owned(),
@@ -742,7 +833,7 @@ mod test {
         assert_eq!(
             response.values.get("key2"),
             Some(&Value {
-                key: "key2".to_owned(),
+                key: Key::try_from("key2").unwrap(),
                 cas: 456,
                 flags: 2,
                 data: "bazbing".as_bytes().to_owned(),
@@ -762,7 +853,7 @@ mod test {
         assert_eq!(
             values.values.get("key1"),
             Some(&Value {
-                key: "key1".to_owned(),
+                key: Key::try_from("key1").unwrap(),
                 cas: 123,
                 flags: 1,
                 data: "foobar".as_bytes().to_owned(),
@@ -832,5 +923,111 @@ mod test {
 
         assert!(response.values.contains_key(&ServerID::from(("cache01.example.com", 11211))));
         assert!(response.errors.contains_key(&ServerID::from(("cache02.example.com", 11211))));
+    }
+
+    #[tokio::test]
+    async fn test_memcached_client_set_multi_success() {
+        let client = new_client!(
+            "cache01.example.com:11211" => "key1" => "MN\r\n".as_bytes(),
+            "cache02.example.com:11211" => "key2" => "MN\r\n".as_bytes(),
+        );
+
+        let res = client
+            .set_multi(
+                vec![
+                    Item {
+                        key: Key::try_from("key1").unwrap(),
+                        flags: 32,
+                        ttl: 300,
+                        data: "hello".as_bytes().to_owned(),
+                    },
+                    Item {
+                        key: Key::try_from("key2").unwrap(),
+                        flags: 64,
+                        ttl: 300,
+                        data: "world".as_bytes().to_owned(),
+                    },
+                ],
+                2,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(2, res.counts.stored);
+        assert_eq!(0, res.counts.unknown);
+        assert_eq!(0, res.counts.not_stored);
+        assert_eq!(0, res.counts.server_error);
+        assert!(res.errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_memcached_client_set_multi_one_server_not_all_stored() {
+        let client = new_client!(
+            "cache01.example.com:11211" => "key1" => "MN\r\n".as_bytes(),
+            "cache02.example.com:11211" => "key2" => "NS\r\nMN\r\n".as_bytes(),
+        );
+
+        let res = client
+            .set_multi(
+                vec![
+                    Item {
+                        key: Key::try_from("key1").unwrap(),
+                        flags: 32,
+                        ttl: 300,
+                        data: "hello".as_bytes().to_owned(),
+                    },
+                    Item {
+                        key: Key::try_from("key2").unwrap(),
+                        flags: 64,
+                        ttl: 300,
+                        data: "world".as_bytes().to_owned(),
+                    },
+                ],
+                2,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(1, res.counts.stored);
+        assert_eq!(0, res.counts.unknown);
+        assert_eq!(1, res.counts.not_stored);
+        assert_eq!(0, res.counts.server_error);
+        assert!(res.errors.is_empty());
+    }
+
+    #[tokio::test]
+    async fn test_memcached_client_set_multi_one_server_error() {
+        let client = new_client!(
+            "cache01.example.com:11211" => "key1" => "MN\r\n".as_bytes(),
+            "cache02.example.com:11211" => "key2" => "ERROR syntax error\r\nMN\r\n".as_bytes(),
+        );
+
+        let res = client
+            .set_multi(
+                vec![
+                    Item {
+                        key: Key::try_from("key1").unwrap(),
+                        flags: 32,
+                        ttl: 300,
+                        data: "hello".as_bytes().to_owned(),
+                    },
+                    Item {
+                        key: Key::try_from("key2").unwrap(),
+                        flags: 64,
+                        ttl: 300,
+                        data: "world".as_bytes().to_owned(),
+                    },
+                ],
+                2,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(1, res.counts.stored);
+        assert_eq!(1, res.counts.unknown);
+        assert_eq!(0, res.counts.not_stored);
+        assert_eq!(0, res.counts.server_error);
+        assert_eq!(1, res.errors.len());
+        assert!(res.errors.contains_key(&ServerID::from(("cache02.example.com", 11211))));
     }
 }

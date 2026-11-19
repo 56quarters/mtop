@@ -21,8 +21,8 @@ mod timeout;
 #[cfg(unix)]
 pub use crate::client::UnixClientFactory;
 pub use crate::client::{
-    MemcachedClient, MemcachedClientConfig, RendezvousSelector, Selector, ServersResponse, TcpClientFactory,
-    TlsTcpClientFactory, ValuesResponse,
+    MemcachedClient, MemcachedClientConfig, RendezvousSelector, Selector, ServersResponse, SetMultiResponse,
+    TcpClientFactory, TlsTcpClientFactory, ValuesResponse,
 };
 
 // Exported so we can benchmark and fuzz them but they aren't needed for the API.
@@ -30,8 +30,8 @@ pub use crate::client::{
 pub use crate::codec::{url_decode, url_encode};
 
 pub use crate::core::{
-    ErrorKind, Key, Memcached, Meta, MtopError, ProtocolError, ProtocolErrorKind, Slab, SlabItem, SlabItems, Slabs,
-    Stats, Value,
+    ErrorKind, Item, Key, Memcached, Meta, MtopError, ProtocolError, ProtocolErrorKind, SetMultiCounts, Slab, SlabItem,
+    SlabItems, Slabs, Stats, Value,
 };
 pub use crate::discovery::{Discovery, Server, ServerID};
 pub use crate::net::TlsConfig;
