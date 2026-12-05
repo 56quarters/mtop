@@ -1,9 +1,11 @@
+use crate::timeout::Timeout;
 use std::borrow::Borrow;
 use std::cmp::Ordering;
 use std::collections::{BTreeSet, HashMap};
 use std::error;
 use std::fmt;
 use std::io;
+use std::ops::{Add, AddAssign};
 use std::str::FromStr;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader, BufWriter};
@@ -399,9 +401,9 @@ impl Ord for Meta {
     }
 }
 
-#[derive(Debug, Default, PartialEq, Eq, Clone, Hash)]
+#[derive(Debug, PartialEq, Eq, Clone, Hash)]
 pub struct Value {
-    pub key: String,
+    pub key: Key,
     pub cas: u64,
     pub flags: u64,
     pub data: Vec<u8>,
@@ -416,6 +418,55 @@ impl PartialOrd for Value {
 impl Ord for Value {
     fn cmp(&self, other: &Self) -> Ordering {
         self.key.cmp(&other.key)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Hash)]
+pub struct Item {
+    pub key: Key,
+    pub flags: u64,
+    pub ttl: u32,
+    pub data: Vec<u8>,
+}
+
+impl PartialOrd for Item {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Item {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.key.cmp(&other.key)
+    }
+}
+
+#[derive(Debug, PartialEq, Eq, Clone, Copy, Hash, Default)]
+pub struct SetMultiCounts {
+    pub not_stored: u64,
+    pub server_error: u64,
+    pub stored: u64,
+    pub unknown: u64,
+}
+
+impl Add for SetMultiCounts {
+    type Output = Self;
+
+    fn add(mut self, rhs: Self) -> Self::Output {
+        self.not_stored += rhs.not_stored;
+        self.server_error += rhs.server_error;
+        self.stored += rhs.stored;
+        self.unknown += rhs.unknown;
+        self
+    }
+}
+
+impl AddAssign for SetMultiCounts {
+    fn add_assign(&mut self, rhs: Self) {
+        self.not_stored += rhs.not_stored;
+        self.server_error += rhs.server_error;
+        self.stored += rhs.stored;
+        self.unknown += rhs.unknown;
     }
 }
 
@@ -582,6 +633,7 @@ pub enum ProtocolErrorKind {
     BadClass,
     Busy,
     Client,
+    Exists,
     NotFound,
     NotStored,
     Server,
@@ -594,6 +646,7 @@ impl fmt::Display for ProtocolErrorKind {
             Self::BadClass => "BADCLASS".fmt(f),
             Self::Busy => "BUSY".fmt(f),
             Self::Client => "CLIENT_ERROR".fmt(f),
+            Self::Exists => "EXISTS".fmt(f),
             Self::NotFound => "NOT_FOUND".fmt(f),
             Self::NotStored => "NOT_STORED".fmt(f),
             Self::Server => "SERVER_ERROR".fmt(f),
@@ -636,6 +689,7 @@ enum Command<'a> {
     Gets(&'a [Key]),
     Incr(&'a Key, u64),
     MetaNoop,
+    MetaSet(&'a Key, u64, u32, &'a [u8]),
     Replace(&'a Key, u64, u32, &'a [u8]),
     Stats,
     StatsItems,
@@ -644,52 +698,85 @@ enum Command<'a> {
     Touch(&'a Key, u32),
 }
 
-impl<'a> From<Command<'a>> for Vec<u8> {
-    fn from(value: Command<'a>) -> Self {
-        match value {
-            Command::Add(key, flags, ttl, data) => storage_command("add", key, flags, ttl, data),
-            Command::CrawlerMetadump => "lru_crawler metadump hash\r\n".to_owned().into_bytes(),
-            Command::Decr(key, delta) => format!("decr {} {}\r\n", key, delta).into_bytes(),
-            Command::Delete(key) => format!("delete {}\r\n", key).into_bytes(),
-            Command::FlushAll(wait) => format!("flush_all {}\r\n", wait).into_bytes(),
-            Command::Gets(keys) => format!("gets {}\r\n", keys.join(" ")).into_bytes(),
-            Command::Incr(key, delta) => format!("incr {} {}\r\n", key, delta).into_bytes(),
-            Command::MetaNoop => "mn\r\n".to_owned().into_bytes(),
-            Command::Replace(key, flags, ttl, data) => storage_command("replace", key, flags, ttl, data),
-            Command::Stats => "stats\r\n".to_owned().into_bytes(),
-            Command::StatsItems => "stats items\r\n".to_owned().into_bytes(),
-            Command::StatsSlabs => "stats slabs\r\n".to_owned().into_bytes(),
-            Command::Set(key, flags, ttl, data) => storage_command("set", key, flags, ttl, data),
-            Command::Touch(key, ttl) => format!("touch {} {}\r\n", key, ttl).into_bytes(),
+impl Command<'_> {
+    fn write_into<W>(self, buf: &mut W)
+    where
+        W: io::Write,
+    {
+        match self {
+            Command::Add(key, flags, ttl, data) => storage_command(buf, "add", key, flags, ttl, data),
+            Command::CrawlerMetadump => {
+                io::Write::write_all(buf, "lru_crawler metadump hash\r\n".as_bytes()).unwrap();
+            }
+            Command::Decr(key, delta) => {
+                write!(buf, "decr {} {}\r\n", key, delta).unwrap();
+            }
+            Command::Delete(key) => {
+                write!(buf, "delete {}\r\n", key).unwrap();
+            }
+            Command::FlushAll(wait) => {
+                write!(buf, "flush_all {}\r\n", wait).unwrap();
+            }
+            Command::Gets(keys) => {
+                write!(buf, "gets {}\r\n", keys.join(" ")).unwrap();
+            }
+            Command::Incr(key, delta) => {
+                write!(buf, "incr {} {}\r\n", key, delta).unwrap();
+            }
+            Command::MetaNoop => {
+                io::Write::write_all(buf, "mn\r\n".as_bytes()).unwrap();
+            }
+            Command::MetaSet(key, flags, ttl, data) => {
+                write!(buf, "ms {} {} q T{} F{}\r\n", key, data.len(), ttl, flags).unwrap();
+                io::Write::write_all(buf, data).unwrap();
+                io::Write::write_all(buf, "\r\n".as_bytes()).unwrap();
+            }
+            Command::Replace(key, flags, ttl, data) => {
+                storage_command(buf, "replace", key, flags, ttl, data);
+            }
+            Command::Stats => {
+                io::Write::write_all(buf, "stats\r\n".as_bytes()).unwrap();
+            }
+            Command::StatsItems => {
+                io::Write::write_all(buf, "stats items\r\n".as_bytes()).unwrap();
+            }
+            Command::StatsSlabs => {
+                io::Write::write_all(buf, "stats slabs\r\n".as_bytes()).unwrap();
+            }
+            Command::Set(key, flags, ttl, data) => {
+                storage_command(buf, "set", key, flags, ttl, data);
+            }
+            Command::Touch(key, ttl) => {
+                write!(buf, "touch {} {}\r\n", key, ttl).unwrap();
+            }
         }
     }
 }
 
-fn storage_command(verb: &str, key: &Key, flags: u64, ttl: u32, data: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(key.len() + data.len() + 32);
-    io::Write::write_all(
-        &mut bytes,
-        format!("{} {} {} {} {}\r\n", verb, key, flags, ttl, data.len()).as_bytes(),
-    )
-    .unwrap();
-    io::Write::write_all(&mut bytes, data).unwrap();
-    io::Write::write_all(&mut bytes, "\r\n".as_bytes()).unwrap();
-    bytes
+fn storage_command<W>(buf: &mut W, verb: &str, key: &Key, flags: u64, ttl: u32, data: &[u8])
+where
+    W: io::Write,
+{
+    write!(buf, "{} {} {} {} {}\r\n", verb, key, flags, ttl, data.len()).unwrap();
+    io::Write::write_all(buf, data).unwrap();
+    io::Write::write_all(buf, "\r\n".as_bytes()).unwrap();
 }
 
 pub struct Memcached {
     read: BufReader<Box<dyn AsyncRead + Send + Sync + Unpin>>,
     write: BufWriter<Box<dyn AsyncWrite + Send + Sync + Unpin>>,
+    timeout: Duration,
 
     buf_pairs: HashMap<String, String>,
     buf_line: String,
+    buf_send: Vec<u8>,
 }
 
 impl Memcached {
     pub const MAX_PAYLOAD_SIZE: usize = 1024 * 1024 * 1024;
     pub const MAX_BUFFER_SIZE: usize = 16 * 1024;
 
-    pub fn new<R, W>(read: R, write: W) -> Self
+    pub fn new<R, W>(read: R, write: W, timeout: Duration) -> Self
     where
         R: AsyncRead + Send + Sync + Unpin + 'static,
         W: AsyncWrite + Send + Sync + Unpin + 'static,
@@ -699,12 +786,14 @@ impl Memcached {
             write: BufWriter::new(Box::new(write)),
             buf_pairs: HashMap::new(),
             buf_line: String::new(),
+            buf_send: Vec::new(),
+            timeout,
         }
     }
 
     /// Get a `Stats` object with the current values of the interesting stats for the server.
     pub async fn stats(&mut self) -> Result<Stats, MtopError> {
-        self.send(Command::Stats).await?;
+        self.send_and_flush(Command::Stats).await?;
         self.read_stats_response().await
     }
 
@@ -713,7 +802,7 @@ impl Memcached {
     /// are stored together in memory. Note that `Slab` IDs may not be contiguous based
     /// on the size of items actually stored by the server.
     pub async fn slabs(&mut self) -> Result<Slabs, MtopError> {
-        self.send(Command::StatsSlabs).await?;
+        self.send_and_flush(Command::StatsSlabs).await?;
         self.read_stats_response().await
     }
 
@@ -722,7 +811,7 @@ impl Memcached {
     /// corresponds to a `Slab` maintained by the server. Note that `SlabItem` IDs may
     /// not be contiguous based on the size of items actually stored by the server.
     pub async fn items(&mut self) -> Result<SlabItems, MtopError> {
-        self.send(Command::StatsItems).await?;
+        self.send_and_flush(Command::StatsItems).await?;
         self.read_stats_response().await
     }
 
@@ -730,14 +819,13 @@ impl Memcached {
     /// time as a UNIX timestamp. Expiration time will be `-1` if the item was set with an
     /// infinite TTL.
     pub async fn metas(&mut self) -> Result<Vec<Meta>, MtopError> {
-        self.send(Command::CrawlerMetadump).await?;
+        self.send_and_flush(Command::CrawlerMetadump).await?;
 
         let mut out = Vec::new();
         let mut ok = false;
 
         loop {
-            self.buf_line.clear();
-            if self.read.read_line(&mut self.buf_line).await? == 0 {
+            if self.read_line().await? == 0 {
                 return Err(MtopError::runtime("unexpected EOF while reading results"));
             }
 
@@ -770,27 +858,26 @@ impl Memcached {
 
     /// Send a simple command to verify our connection to the server is working.
     pub async fn ping(&mut self) -> Result<(), MtopError> {
-        self.send(Command::MetaNoop).await?;
+        self.send_and_flush(Command::MetaNoop).await?;
         self.read_simple_response("MN").await
     }
 
     /// Flush all entries in the cache, optionally after a delay. When a delay is used, the
     /// server will flush entries after a delay but the call will still return immediately.
     pub async fn flush_all(&mut self, wait: Duration) -> Result<(), MtopError> {
-        self.send(Command::FlushAll(wait.as_secs())).await?;
+        self.send_and_flush(Command::FlushAll(wait.as_secs())).await?;
         self.read_simple_response("OK").await
     }
 
     /// Get a map of the requested keys and their corresponding `Value` in the cache
     /// including the key, flags, and data.
-    pub async fn get(&mut self, keys: &[Key]) -> Result<HashMap<String, Value>, MtopError> {
-        self.send(Command::Gets(keys)).await?;
+    pub async fn get(&mut self, keys: &[Key]) -> Result<HashMap<Key, Value>, MtopError> {
+        self.send_and_flush(Command::Gets(keys)).await?;
 
         let mut out = HashMap::with_capacity(keys.len());
-        self.buf_line.clear();
 
         loop {
-            if self.read.read_line(&mut self.buf_line).await? == 0 {
+            if self.read_line().await? == 0 {
                 return Err(MtopError::runtime("unexpected EOF while reading results"));
             }
 
@@ -799,9 +886,8 @@ impl Memcached {
                 break;
             }
 
-            let value = Self::parse_gets_value(line, &mut self.read).await?;
+            let value = Self::parse_gets_value(line, &mut self.read, self.timeout).await?;
             out.insert(value.key.clone(), value);
-            self.buf_line.clear();
         }
 
         Ok(out)
@@ -810,10 +896,9 @@ impl Memcached {
     /// Increment the value of a key by the given delta if the value is numeric returning
     /// the new value. Returns an error if the value is _not_ numeric.
     pub async fn incr(&mut self, key: &Key, delta: u64) -> Result<u64, MtopError> {
-        self.send(Command::Incr(key, delta)).await?;
-        self.buf_line.clear();
+        self.send_and_flush(Command::Incr(key, delta)).await?;
 
-        if self.read.read_line(&mut self.buf_line).await? != 0 {
+        if self.read_line().await? != 0 {
             Self::parse_numeric_response(self.buf_line.trim_end())
         } else {
             Err(MtopError::runtime("unexpected empty response"))
@@ -823,14 +908,35 @@ impl Memcached {
     /// Decrement the value of a key by the given delta if the value is numeric returning
     /// the new value with a minimum of 0. Returns an error if the value is _not_ numeric.
     pub async fn decr(&mut self, key: &Key, delta: u64) -> Result<u64, MtopError> {
-        self.send(Command::Decr(key, delta)).await?;
-        self.buf_line.clear();
+        self.send_and_flush(Command::Decr(key, delta)).await?;
 
-        if self.read.read_line(&mut self.buf_line).await? != 0 {
+        if self.read_line().await? != 0 {
             Self::parse_numeric_response(self.buf_line.trim_end())
         } else {
             Err(MtopError::runtime("unexpected empty response"))
         }
+    }
+
+    /// Store the multiple items in the cache, regardless of whether they already exists.
+    /// Counts indicating how many items are stored or not stored are returned if there are
+    /// no fatal errors (network issues, timeouts) or unexpected errors from the server.
+    pub async fn set_multi<I>(&mut self, items: I, batch: usize) -> Result<SetMultiCounts, MtopError>
+    where
+        I: AsRef<[Item]>,
+    {
+        let mut counts = SetMultiCounts::default();
+
+        for chunk in items.as_ref().chunks(batch) {
+            for item in chunk {
+                self.send(Command::MetaSet(&item.key, item.flags, item.ttl, &item.data)).await?;
+            }
+
+            self.send_and_flush(Command::MetaNoop).await?;
+            let chunk_counts = self.read_meta_storage_response(u64::try_from(chunk.len()).unwrap()).await?;
+            counts += chunk_counts;
+        }
+
+        Ok(counts)
     }
 
     /// Store the provided item in the cache, regardless of whether it already exists.
@@ -838,7 +944,7 @@ impl Memcached {
     where
         V: AsRef<[u8]>,
     {
-        self.send(Command::Set(key, flags, ttl, data.as_ref())).await?;
+        self.send_and_flush(Command::Set(key, flags, ttl, data.as_ref())).await?;
         self.read_simple_response("STORED").await
     }
 
@@ -847,7 +953,7 @@ impl Memcached {
     where
         V: AsRef<[u8]>,
     {
-        self.send(Command::Add(key, flags, ttl, data.as_ref())).await?;
+        self.send_and_flush(Command::Add(key, flags, ttl, data.as_ref())).await?;
         self.read_simple_response("STORED").await
     }
 
@@ -856,19 +962,19 @@ impl Memcached {
     where
         V: AsRef<[u8]>,
     {
-        self.send(Command::Replace(key, flags, ttl, data.as_ref())).await?;
+        self.send_and_flush(Command::Replace(key, flags, ttl, data.as_ref())).await?;
         self.read_simple_response("STORED").await
     }
 
     /// Update the TTL of an item in the cache if it exists, return an error otherwise.
     pub async fn touch(&mut self, key: &Key, ttl: u32) -> Result<(), MtopError> {
-        self.send(Command::Touch(key, ttl)).await?;
+        self.send_and_flush(Command::Touch(key, ttl)).await?;
         self.read_simple_response("TOUCHED").await
     }
 
     /// Delete an item in the cache if it exists, return an error otherwise.
     pub async fn delete(&mut self, key: &Key) -> Result<(), MtopError> {
-        self.send(Command::Delete(key)).await?;
+        self.send_and_flush(Command::Delete(key)).await?;
         self.read_simple_response("DELETED").await
     }
 
@@ -878,10 +984,9 @@ impl Memcached {
         S: TryFrom<&'s HashMap<String, String>, Error = MtopError>,
     {
         self.buf_pairs.clear();
-        self.buf_line.clear();
 
         loop {
-            if self.read.read_line(&mut self.buf_line).await? == 0 {
+            if self.read_line().await? == 0 {
                 return Err(MtopError::runtime("unexpected EOF while reading results"));
             }
 
@@ -892,10 +997,52 @@ impl Memcached {
 
             let (key, val) = Self::parse_stat_line(line)?;
             self.buf_pairs.insert(key.to_owned(), val.to_owned());
-            self.buf_line.clear();
         }
 
         S::try_from(&self.buf_pairs)
+    }
+
+    async fn read_meta_storage_response(&mut self, written: u64) -> Result<SetMultiCounts, MtopError> {
+        let mut counts = SetMultiCounts::default();
+
+        loop {
+            if self.read_line().await? == 0 {
+                return Err(MtopError::runtime("unexpected EOF while reading results"));
+            }
+
+            let line = self.buf_line.trim_end();
+            if line == "MN" {
+                // We use "quiet" mode for storage commands so that they do not send any
+                // output on success and then send a "meta no-op" at the end so we know when
+                // we're done parsing the response.
+                break;
+            } else if let Some(err) = Self::parse_error(line) {
+                // When trying to set items on a server, it's possible that the server will
+                // respond with "not stored" or a server error. These are expected so we add
+                // them to the count object. Anything else is unexpected so we don't know the
+                // state of the connection after that - return early in that case.
+                if err.kind() == ProtocolErrorKind::NotStored {
+                    counts.not_stored += 1;
+                } else if err.kind() == ProtocolErrorKind::Server {
+                    counts.server_error += 1;
+                } else {
+                    // This is a protocol error that we were able to parse, but we don't expect
+                    // any errors besides "not stored" and "server error". Wrap it in a runtime
+                    // error so that this connection isn't reused because we don't know the state
+                    // it is in.
+                    return Err(MtopError::runtime_cause("unexpected protocol error response", err));
+                }
+            } else {
+                return Err(MtopError::runtime(format!("unable to parse '{}'", line)));
+            }
+        }
+
+        // Items are written in "quiet mode" so we don't get a response on success. Therefore,
+        // treat anything that didn't result in an expected error as stored. When this method
+        // returns early, everything from this particular server will be "unknown".
+        counts.stored = written - counts.not_stored - counts.server_error;
+
+        Ok(counts)
     }
 
     fn parse_stat_line(line: &str) -> Result<(&str, &str), MtopError> {
@@ -935,7 +1082,7 @@ impl Memcached {
         Meta::try_from(&*raw)
     }
 
-    async fn parse_gets_value<R>(line: &str, reader: &mut BufReader<R>) -> Result<Value, MtopError>
+    async fn parse_gets_value<R>(line: &str, reader: &mut BufReader<R>, timeout: Duration) -> Result<Value, MtopError>
     where
         R: AsyncRead + Send + Sync + Unpin + 'static,
     {
@@ -950,6 +1097,7 @@ impl Memcached {
                 let flags: u64 = parse_value(flags, line)?;
                 let len: usize = parse_value(len, line)?;
                 let cas: u64 = parse_value(cas, line)?;
+                let key = k.try_into()?;
 
                 // The default max size of an object in Memcached is 1MB and the max-max size is
                 // 1024MB. Place a 1024MB limit on the size that we'll accept here to avoid a denial
@@ -962,34 +1110,8 @@ impl Memcached {
                     )));
                 }
 
-                let data = {
-                    // Don't allocate the entire buffer for the payload up front if the expected
-                    // size of the payload is over ~16KB. Let the buffer grow as we read more data
-                    // off the wire. This avoids wasting memory from bad lengths.
-                    let data_capacity = Self::MAX_BUFFER_SIZE.min(len + 2);
-                    let mut data = Vec::with_capacity(data_capacity);
-                    // Two extra bytes to read the trailing \r\n but then truncate them.
-                    let n = reader.take(u64::try_from(len).unwrap() + 2).read_to_end(&mut data).await?;
-                    if n != len + 2 {
-                        return Err(MtopError::runtime(format!(
-                            "server responded with {} bytes instead of expected {}",
-                            n,
-                            len + 2,
-                        )));
-                    }
-                    if !data.ends_with(b"\r\n") {
-                        return Err(MtopError::runtime("payload does not end with expected CRLF"));
-                    }
-                    data.truncate(len);
-                    data
-                };
-
-                Ok(Value {
-                    key: k.to_owned(),
-                    flags,
-                    cas,
-                    data,
-                })
+                let data = Self::read_value(reader, len, timeout).await?;
+                Ok(Value { key, cas, flags, data })
             }
             _ => {
                 // Response doesn't look like a `VALUE` line, see if the server has
@@ -1014,9 +1136,7 @@ impl Memcached {
     }
 
     async fn read_simple_response(&mut self, expected: &str) -> Result<(), MtopError> {
-        self.buf_line.clear();
-
-        if self.read.read_line(&mut self.buf_line).await? != 0 {
+        if self.read_line().await? != 0 {
             let line = self.buf_line.trim_end();
             if line == expected {
                 Ok(())
@@ -1038,20 +1158,74 @@ impl Memcached {
             (Some("CLIENT_ERROR"), Some(msg)) => (ProtocolErrorKind::Client, Some(msg.to_owned())),
             (Some("ERROR"), None) => (ProtocolErrorKind::Syntax, None),
             (Some("ERROR"), Some(msg)) => (ProtocolErrorKind::Syntax, Some(msg.to_owned())),
-            (Some("NOT_FOUND"), None) => (ProtocolErrorKind::NotFound, None),
-            (Some("NOT_STORED"), None) => (ProtocolErrorKind::NotStored, None),
+            (Some("EXISTS" | "EX"), None) => (ProtocolErrorKind::Exists, None),
+            (Some("NOT_FOUND" | "NF"), None) => (ProtocolErrorKind::NotFound, None),
+            (Some("NOT_STORED" | "NS"), None) => (ProtocolErrorKind::NotStored, None),
             (Some("SERVER_ERROR"), Some(msg)) => (ProtocolErrorKind::Server, Some(msg.to_owned())),
-
             _ => return None,
         };
 
         Some(ProtocolError { kind, message })
     }
 
+    /// Read a single line into the `buf_line` buffer, applying a read timeout.
+    async fn read_line(&mut self) -> Result<usize, MtopError> {
+        async {
+            self.buf_line.clear();
+            Ok(self.read.read_line(&mut self.buf_line).await?)
+        }
+        .timeout(self.timeout, "Memcached.read_line")
+        .await
+    }
+
+    /// Read the payload of a get response, including a trailing \r\n, applying a
+    /// read timeout, and return the value without the trailing \r\n.
+    async fn read_value<R>(reader: &mut BufReader<R>, len: usize, timeout: Duration) -> Result<Vec<u8>, MtopError>
+    where
+        R: AsyncRead + Send + Sync + Unpin + 'static,
+    {
+        async {
+            // Don't allocate the entire buffer for the payload up front if the expected
+            // size of the payload is over ~16KB. Let the buffer grow as we read more data
+            // off the wire. This avoids wasting memory from bad lengths.
+            let mut data = Vec::with_capacity(Self::MAX_BUFFER_SIZE.min(len + 2));
+            // Two extra bytes to read the trailing \r\n but then truncate them.
+            let n = reader.take(u64::try_from(len).unwrap() + 2).read_to_end(&mut data).await?;
+            if n != len + 2 {
+                return Err(MtopError::runtime(format!(
+                    "server responded with {} bytes instead of expected {}",
+                    n,
+                    len + 2,
+                )));
+            }
+            if !data.ends_with(b"\r\n") {
+                return Err(MtopError::runtime("payload does not end with expected CRLF"));
+            }
+            data.truncate(len);
+            Ok(data)
+        }
+        .timeout(timeout, "Memcached.read_value")
+        .await
+    }
+
+    /// Write a command without flushing the write buffer.
     async fn send(&mut self, cmd: Command<'_>) -> Result<(), MtopError> {
-        let cmd_bytes: Vec<u8> = cmd.into();
-        self.write.write_all(&cmd_bytes).await?;
-        Ok(self.write.flush().await?)
+        self.buf_send.clear();
+        cmd.write_into(&mut self.buf_send);
+        Ok(self.write.write_all(&self.buf_send).await?)
+    }
+
+    /// Flush the write buffer, applying a write timeout.
+    async fn flush(&mut self) -> Result<(), MtopError> {
+        async { Ok(self.write.flush().await?) }
+            .timeout(self.timeout, "Memcached.write")
+            .await
+    }
+
+    /// Write a command and flush the write buffer, applying a write timeout.
+    async fn send_and_flush(&mut self, cmd: Command<'_>) -> Result<(), MtopError> {
+        self.send(cmd).await?;
+        self.flush().await
     }
 }
 
@@ -1135,6 +1309,14 @@ impl Borrow<str> for Key {
     }
 }
 
+impl FromStr for Key {
+    type Err = MtopError;
+
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        Key::parse(s)
+    }
+}
+
 impl TryFrom<String> for Key {
     type Error = MtopError;
 
@@ -1161,7 +1343,7 @@ impl TryFrom<&str> for Key {
 
 #[cfg(test)]
 mod test {
-    use super::{ErrorKind, Key, Memcached, Meta, Slab, SlabItem, SlabItems};
+    use super::{ErrorKind, Item, Key, Memcached, Meta, Slab, SlabItem, SlabItems};
     use std::io::{Cursor, Error};
     use std::pin::Pin;
     use std::task::{Context, Poll};
@@ -1266,13 +1448,13 @@ mod test {
         () => ({
             let (tx, rx) = mpsc::unbounded_channel();
             let reads = Vec::new();
-            (rx, Memcached::new(Cursor::new(reads), WriteAdapter { tx }))
+            (rx, Memcached::new(Cursor::new(reads), WriteAdapter { tx }, Duration::from_secs(1)))
         });
         ($($line:expr),+ $(,)?) => ({
             let (tx, rx) = mpsc::unbounded_channel();
             let mut reads = Vec::new();
             $(reads.extend_from_slice($line.as_bytes());)+
-            (rx, Memcached::new(Cursor::new(reads), WriteAdapter { tx }))
+            (rx, Memcached::new(Cursor::new(reads), WriteAdapter { tx }, Duration::from_secs(1)))
         })
     }
 
@@ -1352,13 +1534,13 @@ mod test {
         let res = client.get(&keys).await.unwrap();
 
         let val1 = res.get("foo").unwrap();
-        assert_eq!("foo", val1.key);
+        assert_eq!("foo", val1.key.to_string());
         assert_eq!("bar".as_bytes(), val1.data);
         assert_eq!(u64::MAX, val1.flags);
         assert_eq!(1, val1.cas);
 
         let val2 = res.get("baz").unwrap();
-        assert_eq!("baz", val2.key);
+        assert_eq!("baz", val2.key.to_string());
         assert_eq!("qux".as_bytes(), val2.data);
         assert_eq!(u64::MAX, val2.flags);
         assert_eq!(2, val2.cas);
@@ -1454,8 +1636,113 @@ mod test {
         assert_eq!("mn\r\n", command);
     }
 
+    ///////////////
+    // set multi //
+    ///////////////
+
+    macro_rules! test_set_multi_command {
+        ($response:expr) => {{
+            let (rx, mut client) = client!($response);
+            let res = client
+                .set_multi(
+                    vec![
+                        Item {
+                            key: Key::try_from("key-1").unwrap(),
+                            flags: 32,
+                            ttl: 300,
+                            data: "hello".as_bytes().to_owned(),
+                        },
+                        Item {
+                            key: Key::try_from("key-2").unwrap(),
+                            flags: 64,
+                            ttl: 300,
+                            data: "world".as_bytes().to_owned(),
+                        },
+                    ],
+                    2,
+                )
+                .await;
+
+            (rx, res)
+        }};
+    }
+
+    #[tokio::test]
+    async fn test_memcached_set_multi_success() {
+        let (mut rx, res) = test_set_multi_command!("MN\r\n");
+
+        let command = String::from_utf8(rx.recv().await.unwrap()).unwrap();
+        let counts = res.unwrap();
+        assert_eq!(2, counts.stored);
+        assert_eq!(
+            concat!(
+                "ms key-1 5 q T300 F32\r\nhello\r\n",
+                "ms key-2 5 q T300 F64\r\nworld\r\n",
+                "mn\r\n",
+            ),
+            command,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_memcached_set_multi_not_stored() {
+        let (mut rx, res) = test_set_multi_command!("NS\r\nMN\r\n");
+
+        let command = String::from_utf8(rx.recv().await.unwrap()).unwrap();
+        let counts = res.unwrap();
+        assert_eq!(1, counts.stored);
+        assert_eq!(1, counts.not_stored);
+        assert_eq!(
+            concat!(
+                "ms key-1 5 q T300 F32\r\nhello\r\n",
+                "ms key-2 5 q T300 F64\r\nworld\r\n",
+                "mn\r\n",
+            ),
+            command,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_memcached_set_multi_server_error() {
+        let (mut rx, res) = test_set_multi_command!("SERVER_ERROR out of memory\r\nMN\r\n");
+
+        let command = String::from_utf8(rx.recv().await.unwrap()).unwrap();
+        let counts = res.unwrap();
+        assert_eq!(1, counts.stored);
+        assert_eq!(1, counts.server_error);
+        assert_eq!(
+            concat!(
+                "ms key-1 5 q T300 F32\r\nhello\r\n",
+                "ms key-2 5 q T300 F64\r\nworld\r\n",
+                "mn\r\n",
+            ),
+            command,
+        );
+    }
+
+    #[tokio::test]
+    async fn test_memcached_set_multi_error() {
+        let (mut rx, res) = test_set_multi_command!("ERROR invalid syntax\r\n");
+
+        let command = String::from_utf8(rx.recv().await.unwrap()).unwrap();
+        let err = res.unwrap_err();
+        assert_eq!(ErrorKind::Runtime, err.kind());
+        assert_eq!(
+            concat!(
+                "ms key-1 5 q T300 F32\r\nhello\r\n",
+                "ms key-2 5 q T300 F64\r\nworld\r\n",
+                "mn\r\n",
+            ),
+            command,
+        );
+    }
+
+    /////////
+    // set //
+    /////////
+
     macro_rules! test_store_command_success {
-        ($method:ident, $verb:expr) => {
+        ($method:ident, $verb:expr) => {{
             let (mut rx, mut client) = client!("STORED\r\n");
             let res = client
                 .$method(&Key::parse("test").unwrap(), u64::MAX, 300, "val".as_bytes())
@@ -1464,15 +1751,12 @@ mod test {
             assert!(res.is_ok());
             let bytes = rx.recv().await.unwrap();
             let command = String::from_utf8(bytes).unwrap();
-            assert_eq!(
-                concat!($verb, " test 18446744073709551615 300 3\r\nval\r\n"),
-                command
-            );
-        };
+            assert_eq!(concat!($verb, " test 18446744073709551615 300 3\r\nval\r\n"), command);
+        }};
     }
 
     macro_rules! test_store_command_error {
-        ($method:ident, $verb:expr) => {
+        ($method:ident, $verb:expr) => {{
             let (mut rx, mut client) = client!("NOT_STORED\r\n");
             let res = client
                 .$method(&Key::parse("test").unwrap(), u64::MAX, 300, "val".as_bytes())
@@ -1484,16 +1768,9 @@ mod test {
 
             let bytes = rx.recv().await.unwrap();
             let command = String::from_utf8(bytes).unwrap();
-            assert_eq!(
-                concat!($verb, " test 18446744073709551615 300 3\r\nval\r\n"),
-                command
-            );
-        };
+            assert_eq!(concat!($verb, " test 18446744073709551615 300 3\r\nval\r\n"), command);
+        }};
     }
-
-    /////////
-    // set //
-    /////////
 
     #[tokio::test]
     async fn test_memcached_set_success() {

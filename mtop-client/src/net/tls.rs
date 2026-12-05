@@ -11,7 +11,7 @@ use tokio_rustls::rustls::{ClientConfig, ConfigBuilder, RootCertStore};
 #[derive(Debug, Clone, Default)]
 pub struct TlsConfig {
     /// Path to a custom certificate authority. If not supplied, default root certificates
-    /// from the `webpki_roots` crate are used.
+    /// from the platform are used.
     pub ca_path: Option<PathBuf>,
 
     /// Path to a PEM format client certificate for mTLS. If not supplied, no client authentication

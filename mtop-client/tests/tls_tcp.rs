@@ -9,6 +9,7 @@ use mtop_client::{
 use rustls_pki_types::ServerName;
 use std::future::Future;
 use std::net::SocketAddr;
+use std::time::Duration;
 use tls_common::{TlsServerConfig, handle_client_connection, test_path, tls_server_config};
 use tokio::net::{TcpListener, ToSocketAddrs};
 use tokio::runtime::Handle;
@@ -65,7 +66,7 @@ async fn run_server(server_config: TlsServerConfig, client_config: TlsConfig) ->
     let id = ServerID::from(addr);
     let handle = tokio::spawn(server);
 
-    let factory = TlsTcpClientFactory::new(client_config).await.unwrap();
+    let factory = TlsTcpClientFactory::new(client_config, Duration::from_secs(1)).await.unwrap();
     let selector = RendezvousSelector::new(vec![Server::new(
         id.clone(),
         ServerName::try_from("localhost").unwrap(),

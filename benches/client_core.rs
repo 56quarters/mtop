@@ -2,6 +2,7 @@ use criterion::{BatchSize, Criterion, criterion_group, criterion_main};
 use mtop_client::Memcached;
 use std::io::Cursor;
 use std::sync::OnceLock;
+use std::time::Duration;
 use tokio::runtime::Runtime;
 
 static RT: OnceLock<Runtime> = OnceLock::new();
@@ -11,7 +12,7 @@ fn bench_memcached_stats(c: &mut Criterion) {
 
     c.bench_function("Memcached::stats()", |b| {
         b.iter_batched(
-            || Memcached::new(Cursor::new(STATS), Vec::new()),
+            || Memcached::new(Cursor::new(STATS), Vec::new(), Duration::from_secs(1)),
             |mut conn| {
                 runtime.block_on(async {
                     let _ = conn.stats().await.unwrap();
@@ -23,7 +24,7 @@ fn bench_memcached_stats(c: &mut Criterion) {
 
     c.bench_function("Memcached::metas()", |b| {
         b.iter_batched(
-            || Memcached::new(Cursor::new(METAS), Vec::new()),
+            || Memcached::new(Cursor::new(METAS), Vec::new(), Duration::from_secs(1)),
             |mut conn| {
                 runtime.block_on(async {
                     let _ = conn.metas().await.unwrap();
@@ -39,7 +40,7 @@ fn bench_memcached_read_write(c: &mut Criterion) {
 
     c.bench_function("Memcached::get()", |b| {
         b.iter_batched(
-            || Memcached::new(Cursor::new(GETS), Vec::new()),
+            || Memcached::new(Cursor::new(GETS), Vec::new(), Duration::from_secs(1)),
             |mut conn| {
                 runtime.block_on(async {
                     let _ = conn

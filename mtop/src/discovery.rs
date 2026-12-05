@@ -9,6 +9,7 @@ use tracing::{Instrument, Level};
 pub async fn new_client(
     servers: &[Server],
     max_connections: u64,
+    timeout: Duration,
     tls: Option<TlsConfig>,
 ) -> Result<MemcachedClient, MtopError> {
     let is_unix = servers.iter().any(|s| matches!(s.id(), ServerID::Path(_)));
@@ -19,9 +20,9 @@ pub async fn new_client(
     };
 
     if is_unix {
-        new_client_unix(selector, config, tls).await
+        new_client_unix(selector, config, timeout, tls).await
     } else {
-        new_client_tcp(selector, config, tls).await
+        new_client_tcp(selector, config, timeout, tls).await
     }
 }
 
@@ -29,6 +30,7 @@ pub async fn new_client(
 async fn new_client_unix<S>(
     selector: S,
     config: MemcachedClientConfig,
+    timeout: Duration,
     tls: Option<TlsConfig>,
 ) -> Result<MemcachedClient, MtopError>
 where
@@ -39,7 +41,7 @@ where
     if let Some(_tls) = tls {
         Err(MtopError::configuration("TLS is not supported when using UNIX sockets"))
     } else {
-        let factory = UnixClientFactory;
+        let factory = UnixClientFactory::new(timeout);
         Ok(MemcachedClient::new(config, Handle::current(), selector, factory))
     }
 }
@@ -48,6 +50,7 @@ where
 async fn new_client_unix<S>(
     _selector: S,
     _config: MemcachedClientConfig,
+    _timeout: Duration,
     _tls: Option<TlsConfig>,
 ) -> Result<MemcachedClient, MtopError>
 where
@@ -61,16 +64,17 @@ where
 async fn new_client_tcp<S>(
     selector: S,
     config: MemcachedClientConfig,
+    timeout: Duration,
     tls: Option<TlsConfig>,
 ) -> Result<MemcachedClient, MtopError>
 where
     S: Selector + Send + Sync + 'static,
 {
     if let Some(tls) = tls {
-        let factory = TlsTcpClientFactory::new(tls).await?;
+        let factory = TlsTcpClientFactory::new(tls, timeout).await?;
         Ok(MemcachedClient::new(config, Handle::current(), selector, factory))
     } else {
-        let factory = TcpClientFactory;
+        let factory = TcpClientFactory::new(timeout);
         Ok(MemcachedClient::new(config, Handle::current(), selector, factory))
     }
 }

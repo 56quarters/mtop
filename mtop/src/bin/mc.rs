@@ -2,14 +2,13 @@ use clap::{Args, Parser, Subcommand, ValueHint};
 use mtop::bench::{Bencher, Percent, Summary};
 use mtop::check::{Bundle, Checker};
 use mtop::duration::DurationString;
-use mtop_client::{Discovery, Memcached, MemcachedClient, Meta, MtopError, Timeout, TlsConfig, Value};
+use mtop_client::{Discovery, Key, Memcached, MemcachedClient, Meta, MtopError, TlsConfig, Value};
 use rustls_pki_types::{InvalidDnsNameError, ServerName};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 use std::{env, io, slice};
 use tokio::io::{AsyncReadExt, AsyncWriteExt, BufReader, BufWriter};
 use tokio::runtime::Handle;
@@ -324,15 +323,16 @@ async fn main() -> ExitCode {
         }
     };
 
-    let client = match mtop::discovery::new_client(&servers, opts.connections.get(), (&opts).try_into().ok()).await {
-        Ok(v) => v,
-        Err(e) => {
-            tracing::error!(message = "unable to initialize memcached client", host = opts.host, err = %e);
-            return ExitCode::FAILURE;
-        }
-    };
+    let client =
+        match mtop::discovery::new_client(&servers, opts.connections.get(), timeout, (&opts).try_into().ok()).await {
+            Ok(v) => v,
+            Err(e) => {
+                tracing::error!(message = "unable to initialize memcached client", host = opts.host, err = %e);
+                return ExitCode::FAILURE;
+            }
+        };
 
-    if let Err(e) = connect(&client, timeout).await {
+    if let Err(e) = connect(&client).await {
         tracing::error!(message = "unable to connect", host = opts.host, err = %e);
         return ExitCode::FAILURE;
     };
@@ -353,12 +353,8 @@ async fn main() -> ExitCode {
     }
 }
 
-async fn connect(client: &MemcachedClient, timeout: Duration) -> Result<(), MtopError> {
-    let pings = client
-        .ping()
-        .timeout(timeout, "client.ping")
-        .instrument(tracing::span!(Level::INFO, "client.ping"))
-        .await?;
+async fn connect(client: &MemcachedClient) -> Result<(), MtopError> {
+    let pings = client.ping().instrument(tracing::span!(Level::INFO, "client.ping")).await?;
 
     if let Some((_server, err)) = pings.errors.into_iter().next() {
         return Err(err);
@@ -378,7 +374,6 @@ async fn run_add(opts: &McConfig, cmd: &AddCommand, client: &MemcachedClient) ->
 
     if let Err(e) = client
         .add(&cmd.key, 0, cmd.ttl_secs, &buf)
-        .timeout(opts.timeout.as_duration(), "client.add")
         .instrument(tracing::span!(Level::INFO, "client.add"))
         .await
     {
@@ -434,7 +429,6 @@ async fn run_check(opts: &McConfig, cmd: &CheckCommand, client: MemcachedClient,
 async fn run_decr(opts: &McConfig, cmd: &DecrCommand, client: &MemcachedClient) -> ExitCode {
     if let Err(e) = client
         .decr(&cmd.key, cmd.delta)
-        .timeout(opts.timeout.as_duration(), "client.decr")
         .instrument(tracing::span!(Level::INFO, "client.decr"))
         .await
     {
@@ -448,7 +442,6 @@ async fn run_decr(opts: &McConfig, cmd: &DecrCommand, client: &MemcachedClient) 
 async fn run_delete(opts: &McConfig, cmd: &DeleteCommand, client: &MemcachedClient) -> ExitCode {
     if let Err(e) = client
         .delete(&cmd.key)
-        .timeout(opts.timeout.as_duration(), "client.delete")
         .instrument(tracing::span!(Level::INFO, "client.delete"))
         .await
     {
@@ -462,7 +455,6 @@ async fn run_delete(opts: &McConfig, cmd: &DeleteCommand, client: &MemcachedClie
 async fn run_flush_all(opts: &McConfig, cmd: &FlushAllCommand, client: &MemcachedClient) -> ExitCode {
     let response = match client
         .flush_all(cmd.wait.as_duration())
-        .timeout(opts.timeout.as_duration(), "client.flush_all")
         .instrument(tracing::span!(Level::INFO, "client.flush_all"))
         .await
     {
@@ -499,7 +491,6 @@ async fn run_flush_all(opts: &McConfig, cmd: &FlushAllCommand, client: &Memcache
 async fn run_get(opts: &McConfig, cmd: &GetCommand, client: &MemcachedClient) -> ExitCode {
     let response = match client
         .get(slice::from_ref(&cmd.key))
-        .timeout(opts.timeout.as_duration(), "client.get")
         .instrument(tracing::span!(Level::INFO, "client.get"))
         .await
     {
@@ -510,7 +501,10 @@ async fn run_get(opts: &McConfig, cmd: &GetCommand, client: &MemcachedClient) ->
         }
     };
 
-    if let Some(v) = response.values.get(&cmd.key)
+    // We know it's safe to unwrap here because the key was already validated in the
+    // get call to the client.
+    let key = Key::try_from(&cmd.key).unwrap();
+    if let Some(v) = response.values.get(&key)
         && let Err(e) = print_data(v).await
     {
         tracing::warn!(message = "error writing output", err = %e);
@@ -530,7 +524,6 @@ async fn run_get(opts: &McConfig, cmd: &GetCommand, client: &MemcachedClient) ->
 async fn run_incr(opts: &McConfig, cmd: &IncrCommand, client: &MemcachedClient) -> ExitCode {
     if let Err(e) = client
         .incr(&cmd.key, cmd.delta)
-        .timeout(opts.timeout.as_duration(), "client.incr")
         .instrument(tracing::span!(Level::INFO, "client.incr"))
         .await
     {
@@ -542,12 +535,7 @@ async fn run_incr(opts: &McConfig, cmd: &IncrCommand, client: &MemcachedClient) 
 }
 
 async fn run_keys(opts: &McConfig, cmd: &KeysCommand, client: &MemcachedClient) -> ExitCode {
-    let response = match client
-        .metas()
-        .timeout(opts.timeout.as_duration(), "client.metas")
-        .instrument(tracing::span!(Level::INFO, "client.metas"))
-        .await
-    {
+    let response = match client.metas().instrument(tracing::span!(Level::INFO, "client.metas")).await {
         Ok(v) => v,
         Err(e) => {
             tracing::error!(message = "unable to list keys", host = opts.host, err = %e);
@@ -585,7 +573,6 @@ async fn run_replace(opts: &McConfig, cmd: &ReplaceCommand, client: &MemcachedCl
 
     if let Err(e) = client
         .replace(&cmd.key, 0, cmd.ttl_secs, &buf)
-        .timeout(opts.timeout.as_duration(), "client.replace")
         .instrument(tracing::span!(Level::INFO, "client.replace"))
         .await
     {
@@ -607,7 +594,6 @@ async fn run_set(opts: &McConfig, cmd: &SetCommand, client: &MemcachedClient) ->
 
     if let Err(e) = client
         .set(&cmd.key, 0, cmd.ttl_secs, &buf)
-        .timeout(opts.timeout.as_duration(), "client.set")
         .instrument(tracing::span!(Level::INFO, "client.set"))
         .await
     {
@@ -621,7 +607,6 @@ async fn run_set(opts: &McConfig, cmd: &SetCommand, client: &MemcachedClient) ->
 async fn run_touch(opts: &McConfig, cmd: &TouchCommand, client: &MemcachedClient) -> ExitCode {
     if let Err(e) = client
         .touch(&cmd.key, cmd.ttl_secs)
-        .timeout(opts.timeout.as_duration(), "client.touch")
         .instrument(tracing::span!(Level::INFO, "client.touch"))
         .await
     {
