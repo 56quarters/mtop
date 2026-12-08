@@ -1216,21 +1216,21 @@ impl Memcached {
         cmd.write_into(&mut self.buf_send);
 
         async { Ok(self.write.write_all(&self.buf_send).await?) }
-            .timeout(self.timeout, "Memcached.write")
-            .await
-    }
-
-    /// Flush the write buffer, applying a write timeout.
-    async fn flush(&mut self) -> Result<(), MtopError> {
-        async { Ok(self.write.flush().await?) }
-            .timeout(self.timeout, "Memcached.flush")
+            .timeout(self.timeout, "Memcached.send")
             .await
     }
 
     /// Write a command and flush the write buffer, applying a write timeout.
     async fn send_and_flush(&mut self, cmd: Command<'_>) -> Result<(), MtopError> {
-        self.send(cmd).await?;
-        self.flush().await
+        self.buf_send.clear();
+        cmd.write_into(&mut self.buf_send);
+
+        async {
+            self.write.write_all(&self.buf_send).await?;
+            Ok(self.write.flush().await?)
+        }
+        .timeout(self.timeout, "Memcached.send_and_flush")
+        .await
     }
 }
 
