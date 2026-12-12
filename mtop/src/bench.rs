@@ -1,4 +1,4 @@
-use mtop_client::{MemcachedClient, MtopError, Timeout};
+use mtop_client::{MemcachedClient, MtopError};
 use rand::RngExt;
 use rand_distr::Exp;
 use std::fmt;
@@ -57,7 +57,6 @@ pub struct Bencher {
     client: Arc<MemcachedClient>,
     handle: Handle,
     delay: Duration,
-    timeout: Duration,
     ttl: Duration,
     write_percent: Percent,
     concurrency: usize,
@@ -67,18 +66,14 @@ pub struct Bencher {
 impl Bencher {
     /// Create a new `Bencher` that uses the provided client and handle to spawn one or
     /// more benchmarking tasks. `delay` is the amount of time to wait between each batch
-    /// of gets and sets. `timeout` is how long each individual get or set call may take.
-    /// `ttl` is the Time-To-Live set on each entry in the cache. `write_percent` is a
-    /// number between 0 and 1 that indicates what percent of writes should be done
-    /// compared to reads. `concurrency` is the number of benchmarking tests that will
-    /// be run at once.
-    // STFU clippy
-    #[allow(clippy::too_many_arguments)]
+    /// of gets and sets. `ttl` is the Time-To-Live set on each entry in the cache.
+    /// `write_percent` is a number between 0 and 1 that indicates what percent of writes
+    /// should be done compared to reads. `concurrency` is the number of benchmarking tests
+    /// that will be run at once.
     pub fn new(
         client: MemcachedClient,
         handle: Handle,
         delay: Duration,
-        timeout: Duration,
         ttl: Duration,
         write_percent: Percent,
         concurrency: usize,
@@ -88,7 +83,6 @@ impl Bencher {
             client: Arc::new(client),
             handle,
             delay,
-            timeout,
             ttl,
             write_percent,
             concurrency,
@@ -109,7 +103,6 @@ impl Bencher {
             let client = self.client.clone();
             let write_percent = self.write_percent;
             let ttl = self.ttl.as_secs() as u32;
-            let timeout = self.timeout;
             let start = Instant::now();
 
             tasks.push((worker, self.handle.spawn(async move {
@@ -123,7 +116,7 @@ impl Bencher {
                     for kv in fixture.kvs.iter() {
                         // Write a small percentage of fixture data because cache workloads skew read heavy.
                         if rand::rng().random_bool(write_percent.as_f64()) {
-                            if let Err(e) = client.set(kv.key(), 0, ttl, kv.payload()).timeout(timeout, "client.set").await {
+                            if let Err(e) = client.set(kv.key(), 0, ttl, kv.payload()).await {
                                 tracing::debug!(message = "unable to set item", key = kv.key(), payload_size = kv.len(), err = %e);
                             } else {
                                 stats.sets += 1;
@@ -136,7 +129,7 @@ impl Bencher {
 
                     for batch in fixture.kvs.chunks(GET_BATCH_SIZE) {
                         let keys = batch.iter().map(|kv| kv.key()).collect::<Vec<_>>();
-                        match client.get(keys).timeout(timeout, "client.get").await {
+                        match client.get(keys).await {
                             Ok(v) => {
                                 stats.gets += GET_BATCH_SIZE as u64;
                                 for (id, e) in v.errors {
