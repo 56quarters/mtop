@@ -242,8 +242,7 @@ async fn run_read(_: &ReadCommand) -> ExitCode {
         }
     };
 
-    write_text_message(&msg).await;
-    ExitCode::SUCCESS
+    write_text_message(&msg).await
 }
 
 async fn run_write(cmd: &WriteCommand) -> ExitCode {
