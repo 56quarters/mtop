@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.18.0 - 2026-12-12
+
+- Change a few instances in `mtop`, `mc`, and `dns` binaries where 'duration strings' were
+  not used or the old non-duration string option was not removed.
+- Require non-zero duration strings in most places (timeouts, test duration, etc.).
+- Limit DNS messages read from the `dns` binary to 64 KB.
+- Limit Memcached payloads read from `mc` commands to the max the client allows (1 GB).
+- Fix DNS domain parsing to reject duplicated `.` separators in names.
+- Switch TLS connections to use the platform roots when not overridden instead of bundled
+  roots set at build time.
+- Fix Memcached result parsing to consider EOF an error instead of the end of a response.
+- Fix client to disallow empty strings as Memcached keys.
+- Improve parsing of DNS resolv.conf files to be more consistent.
+- Apply network timeouts to each individual network operation interacting with Memcached
+  rather than the entire operation.
+
 ## 0.17.0 - 2026-08-12
 
 - Change all time-related CLI flags to use 'duration strings' instead of including
