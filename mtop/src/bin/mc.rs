@@ -34,7 +34,7 @@ struct McConfig {
     host: String,
 
     /// Timeout for Memcached network operations, in duration string format (value followed by units: 'h', 'm', 's', 'ms', 'us', 'ns').
-    #[arg(long, env = "MC_TIMEOUT", value_parser = DurationString::non_zero, default_value_t = DurationString::must("30s"))]
+    #[arg(long, env = "MC_TIMEOUT", value_parser = DurationString::non_zero, default_value_t = DurationString::must("5s"))]
     timeout: DurationString,
 
     /// Maximum number of idle connections to maintain per host.
@@ -384,7 +384,7 @@ async fn run_add(opts: &McConfig, cmd: &AddCommand, client: &MemcachedClient) ->
     }
 }
 
-async fn run_bench(opts: &McConfig, cmd: &BenchCommand, client: MemcachedClient) -> ExitCode {
+async fn run_bench(_opts: &McConfig, cmd: &BenchCommand, client: MemcachedClient) -> ExitCode {
     let stop = Arc::new(AtomicBool::new(false));
     mtop::sig::wait_for_interrupt(Handle::current(), stop.clone()).await;
 
@@ -392,7 +392,6 @@ async fn run_bench(opts: &McConfig, cmd: &BenchCommand, client: MemcachedClient)
         client,
         Handle::current(),
         cmd.delay.as_duration(),
-        opts.timeout.as_duration(),
         cmd.ttl.as_duration(),
         cmd.write_percent,
         cmd.concurrency.get(),
