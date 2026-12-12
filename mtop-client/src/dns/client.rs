@@ -605,7 +605,7 @@ mod test {
         let result = client.resolve(id, name, RecordType::A, RecordClass::INET).await.unwrap();
 
         assert_eq!(ResponseCode::NameError, result.flags().get_response_code());
-        assert!(result.answers().is_empty());
+        assert_eq!(result.answers(), []);
     }
 
     #[tokio::test]

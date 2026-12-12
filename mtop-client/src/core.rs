@@ -2067,7 +2067,7 @@ mod test {
         let (_rx, mut client) = client!("STAT active_slabs 0\r\n", "STAT total_malloced 0\r\n", "END\r\n");
         let res = client.slabs().await.unwrap();
 
-        assert!(res.0.is_empty());
+        assert_eq!(res.0, []);
     }
 
     #[tokio::test]
@@ -2260,7 +2260,7 @@ mod test {
         let (_rx, mut client) = client!("END\r\n");
         let res = client.metas().await.unwrap();
 
-        assert!(res.is_empty());
+        assert_eq!(res, []);
     }
 
     #[tokio::test]
